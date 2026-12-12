@@ -167,7 +167,7 @@
             </div>
             <div class="form-group">
                 <label class="form-label">API URL</label>
-                <input type="text" class="form-input" id="apiUrl" value="https://api.openai.com/v1/chat/completions" placeholder="https://api.openai.com/v1/chat/completions">
+                <input type="text" class="form-input" id="apiUrl" value="http://127.0.0.1:8080/v1" placeholder="http://127.0.0.1:8080/v1">
             </div>
             <div class="form-group">
                 <label class="form-label">API Key</label>
@@ -257,8 +257,11 @@
     <input type="file" id="importFileInput" style="display: none;" accept=".json">
 
     <script>
+        const DEFAULT_SETTINGS = { apiUrl: 'http://127.0.0.1:8080/v1', apiModel: 'gpt-4', apiKey: '', modelMode: 'select' };
+
         const app = {
-            settings: { apiUrl: 'https://api.openai.com/v1/chat/completions', apiModel: 'gpt-4', apiKey: '', modelMode: 'select' },
+            settings: { ...DEFAULT_SETTINGS },
+            settingsFormReady: false,
             conversations: [],
             currentConversationId: null,
             abortController: null,
@@ -270,6 +273,7 @@
                 marked.setOptions({ breaks: true, gfm: true, headerIds: false, mangle: false });
                 this.loadSettings();
                 this.loadConversations();
+                this.setupSettingsAutoSave();
                 if (!this.settings.apiKey) {
                     this.openSettings();
                 }
@@ -281,12 +285,51 @@
             },
 
             loadSettings() {
-                const stored = localStorage.getItem('xsukaxAIChatSettings');
-                if (stored) this.settings = JSON.parse(stored);
+                try {
+                    const stored = localStorage.getItem('xsukaxAIChatSettings');
+                    if (stored) {
+                        this.settings = { ...DEFAULT_SETTINGS, ...JSON.parse(stored) };
+                    }
+                } catch (e) {
+                    console.warn('Could not load settings from localStorage:', e);
+                    this.settings = { ...DEFAULT_SETTINGS };
+                }
             },
 
             saveSettingsToStorage() {
-                localStorage.setItem('xsukaxAIChatSettings', JSON.stringify(this.settings));
+                try {
+                    localStorage.setItem('xsukaxAIChatSettings', JSON.stringify(this.settings));
+                } catch (e) {
+                    console.warn('Could not save settings to localStorage:', e);
+                }
+            },
+
+            persistFormSettings() {
+                if (!this.settingsFormReady) return;
+                const isManual = document.getElementById('modelModeManual').checked;
+                this.settings.apiUrl = document.getElementById('apiUrl').value.trim();
+                this.settings.apiKey = document.getElementById('apiKey').value.trim();
+                this.settings.modelMode = isManual ? 'manual' : 'select';
+                this.settings.apiModel = isManual
+                    ? document.getElementById('apiModelInput').value.trim()
+                    : document.getElementById('apiModelSelect').value;
+                this.saveSettingsToStorage();
+            },
+
+            setupSettingsAutoSave() {
+                ['apiUrl', 'apiKey', 'apiModelInput'].forEach(id => {
+                    const el = document.getElementById(id);
+                    if (el) {
+                        el.addEventListener('input', () => this.persistFormSettings());
+                        el.addEventListener('change', () => this.persistFormSettings());
+                    }
+                });
+                const select = document.getElementById('apiModelSelect');
+                if (select) select.addEventListener('change', () => this.persistFormSettings());
+                document.querySelectorAll('input[name="modelMode"]').forEach(radio => {
+                    radio.addEventListener('change', () => this.persistFormSettings());
+                });
+                window.addEventListener('beforeunload', () => this.persistFormSettings());
             },
 
             loadConversations() {
@@ -321,6 +364,7 @@
                     }
                 }
                 
+                this.settingsFormReady = true;
                 document.getElementById('settingsModal').classList.add('active');
             },
 
@@ -334,6 +378,17 @@
                 document.getElementById('modelInputGroup').style.display = isManual ? 'block' : 'none';
             },
 
+            buildApiUrl(baseUrl, endpoint) {
+                let url = (baseUrl || '').trim().replace(/\/+$/, '');
+                // If a full endpoint was pasted, drop it so the right one can be added.
+                url = url.replace(/\/chat\/completions$/, '').replace(/\/models$/, '');
+                // Default to the /v1 API root when no version segment is present.
+                if (!/\/v\d+$/.test(url)) {
+                    url += '/v1';
+                }
+                return url + endpoint;
+            },
+
             async fetchAvailableModels() {
                 const apiUrl = document.getElementById('apiUrl').value.trim();
                 const apiKey = document.getElementById('apiKey').value.trim();
@@ -343,7 +398,7 @@
                     return;
                 }
                 
-                const modelsUrl = apiUrl.replace('/chat/completions', '/models').replace('/v1/v1/', '/v1/');
+                const modelsUrl = this.buildApiUrl(apiUrl, '/models');
                 
                 try {
                     this.showNotification('Fetching Models', 'Please wait...');
@@ -432,7 +487,7 @@
                     reader.onload = (e) => {
                         try {
                             const imported = JSON.parse(e.target.result);
-                            this.settings = imported;
+                            this.settings = { ...DEFAULT_SETTINGS, ...imported };
                             this.saveSettingsToStorage();
                             document.getElementById('apiUrl').value = this.settings.apiUrl;
                             document.getElementById('apiKey').value = this.settings.apiKey;
@@ -703,7 +758,7 @@
                 let fullText = '';
                 
                 try {
-                    const response = await fetch(this.settings.apiUrl, {
+                    const response = await fetch(this.buildApiUrl(this.settings.apiUrl, '/chat/completions'), {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + this.settings.apiKey },
                         body: JSON.stringify({ model: this.settings.apiModel, messages: conv.messages.slice(0, -1), stream: true }),
