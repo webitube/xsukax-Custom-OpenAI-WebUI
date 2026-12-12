@@ -116,6 +116,22 @@
         .model-mode-toggle label { font-size: 13px; display: flex; align-items: center; gap: 6px; cursor: pointer; }
         .model-mode-toggle input[type="radio"] { cursor: pointer; }
         .info-text { font-size: 12px; color: #6e7681; margin-top: 4px; }
+        .stats-panel { border-bottom: 1px solid #30363d; background: #0d1117; }
+        .stats-header { display: flex; align-items: center; gap: 12px; padding: 8px 24px; cursor: pointer; user-select: none; }
+        .stats-header:hover { background: #161b22; }
+        .stats-title { font-size: 12px; font-weight: 600; color: #8b949e; white-space: nowrap; }
+        .stats-summary { flex: 1; font-size: 12px; color: #6e7681; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .stats-toggle { font-size: 12px; color: #6e7681; transition: transform 0.2s; }
+        .stats-toggle.collapsed { transform: rotate(-90deg); }
+        .stats-body { padding: 0 24px 12px; }
+        .stats-body.collapsed { display: none; }
+        .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
+        .stat { background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 8px 10px; }
+        .stat-label { display: block; font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; color: #6e7681; margin-bottom: 2px; }
+        .stat-value { font-size: 13px; font-weight: 600; color: #c9d1d9; }
+        .stat-value.good { color: #3fb950; }
+        .stat-value.warn { color: #d29922; }
+        .stat-value.bad { color: #f85149; }
         ::-webkit-scrollbar { width: 8px; height: 8px; }
         ::-webkit-scrollbar-track { background: #0d1117; }
         ::-webkit-scrollbar-thumb { background: #30363d; border-radius: 4px; }
@@ -139,6 +155,17 @@
                     <div class="chat-header-subtitle">Advanced AI Chat Interface</div>
                 </div>
                 <button class="settings-btn" onclick="app.openSettings()">⚙ Settings</button>
+            </div>
+
+            <div class="stats-panel" id="statsPanel">
+                <div class="stats-header" onclick="app.toggleStats()">
+                    <span class="stats-title">📊 Inference Stats</span>
+                    <span class="stats-summary" id="statsSummary">Waiting for server…</span>
+                    <span class="stats-toggle" id="statsToggle">▼</span>
+                </div>
+                <div class="stats-body" id="statsBody">
+                    <div class="stats-grid" id="statsGrid"></div>
+                </div>
             </div>
             
             <div class="chat-messages" id="chatMessages">
@@ -268,6 +295,9 @@
             renameConversationId: null,
             exportConversationId: null,
             availableModels: [],
+            statusTimer: null,
+            statusInFlight: false,
+            statsCollapsed: false,
 
             init() {
                 marked.setOptions({ breaks: true, gfm: true, headerIds: false, mangle: false });
@@ -282,6 +312,12 @@
                 }
                 this.autoResizeTextarea();
                 this.setupImportHandler();
+                this.statsCollapsed = localStorage.getItem('xsukaxStatsCollapsed') === '1';
+                if (this.statsCollapsed) {
+                    document.getElementById('statsBody').classList.add('collapsed');
+                    document.getElementById('statsToggle').classList.add('collapsed');
+                }
+                this.startStatusPolling();
             },
 
             loadSettings() {
@@ -329,7 +365,10 @@
                 document.querySelectorAll('input[name="modelMode"]').forEach(radio => {
                     radio.addEventListener('change', () => this.persistFormSettings());
                 });
-                window.addEventListener('beforeunload', () => this.persistFormSettings());
+                window.addEventListener('beforeunload', () => {
+                    this.persistFormSettings();
+                    this.stopStatusPolling();
+                });
             },
 
             loadConversations() {
@@ -387,6 +426,124 @@
                     url += '/v1';
                 }
                 return url + endpoint;
+            },
+
+            startStatusPolling() {
+                this.stopStatusPolling();
+                if (!this.settings.apiKey) {
+                    this.renderStatsError('configure an API key');
+                    return;
+                }
+                this.fetchStatus();
+                this.statusTimer = setInterval(() => this.fetchStatus(), 5000);
+            },
+
+            stopStatusPolling() {
+                if (this.statusTimer) {
+                    clearInterval(this.statusTimer);
+                    this.statusTimer = null;
+                }
+            },
+
+            async fetchStatus() {
+                if (this.statusInFlight || !this.settings.apiKey) return;
+                this.statusInFlight = true;
+                try {
+                    const response = await fetch(this.buildApiUrl(this.settings.apiUrl, '/status'), {
+                        method: 'GET',
+                        headers: { 'Authorization': 'Bearer ' + this.settings.apiKey }
+                    });
+                    if (!response.ok) throw new Error('HTTP ' + response.status);
+                    this.renderStats(await response.json());
+                } catch (error) {
+                    this.renderStatsError(error.message);
+                } finally {
+                    this.statusInFlight = false;
+                }
+            },
+
+            renderStatsError(message) {
+                const summary = document.getElementById('statsSummary');
+                if (summary) summary.textContent = 'Unavailable: ' + message;
+                const grid = document.getElementById('statsGrid');
+                if (grid) grid.innerHTML = '';
+            },
+
+            renderStats(data) {
+                const summary = document.getElementById('statsSummary');
+                const grid = document.getElementById('statsGrid');
+                if (!summary || !grid) return;
+
+                const gpu = data.machine?.gpu || {};
+                const ram = data.machine?.ram || {};
+                const timings = data.last_timings || {};
+                const activity = data.activity || {};
+                const context = data.context || {};
+                const concurrency = data.concurrency || {};
+                const draftRate = timings.draft_n ? (100 * (timings.draft_n_accepted || 0) / timings.draft_n) : null;
+
+                summary.textContent = [
+                    data.model || 'model',
+                    data.loaded ? 'loaded' : 'not loaded',
+                    timings.predicted_per_second ? this.formatNumber(timings.predicted_per_second, 1) + ' tok/s' : null,
+                    gpu.util_pct != null ? 'GPU ' + gpu.util_pct + '%' : null
+                ].filter(Boolean).join(' · ');
+
+                const stats = [
+                    ['Model', data.model || '—'],
+                    ['Status', data.loaded ? 'Loaded' : 'Not loaded', data.loaded ? 'good' : 'warn'],
+                    ['Engine', data.engine || '—'],
+                    ['Uptime', this.formatUptime(data.uptime_s)],
+                    ['Context', context.native ? this.formatNumber(context.native, 0) + ' tokens' : '—'],
+                    ['Concurrency', (concurrency.serving ?? '—') + ' / ' + (concurrency.requested ?? '—')],
+                    ['Requests', (activity.requests ?? '—') + (activity.in_flight ? ' (' + activity.in_flight + ' in flight)' : '')],
+                    ['Prompt tok/s', timings.prompt_per_second ? this.formatNumber(timings.prompt_per_second, 1) : '—'],
+                    ['Output tok/s', timings.predicted_per_second ? this.formatNumber(timings.predicted_per_second, 1) : '—'],
+                    ['Last tokens', (timings.prompt_n ?? '—') + ' in / ' + (timings.predicted_n ?? '—') + ' out'],
+                    ['Draft acceptance', draftRate != null ? this.formatNumber(draftRate, 1) + '%' : '—'],
+                    ['GPU', gpu.name || '—'],
+                    ['GPU util', gpu.util_pct != null ? gpu.util_pct + '%' : '—', gpu.util_pct >= 90 ? 'warn' : ''],
+                    ['GPU temp', gpu.temp_c != null ? gpu.temp_c + ' °C' : '—'],
+                    ['GPU power', gpu.power_w != null ? this.formatNumber(gpu.power_w, 0) + ' W' : '—'],
+                    ['VRAM', gpu.used_mib != null && gpu.total_mib ? this.formatNumber(gpu.used_mib / 1024, 1) + ' / ' + this.formatNumber(gpu.total_mib / 1024, 1) + ' GB' : '—'],
+                    ['RAM', ram.used_gib != null && ram.total_gib ? this.formatNumber(ram.used_gib, 1) + ' / ' + this.formatNumber(ram.total_gib, 1) + ' GB' : '—']
+                ];
+
+                grid.innerHTML = stats.map(([label, value, cls]) =>
+                    '<div class="stat"><span class="stat-label">' + this.escapeHtml(label) + '</span><span class="stat-value ' + (cls || '') + '">' + this.escapeHtml(String(value)) + '</span></div>'
+                ).join('');
+            },
+
+            toggleStats() {
+                const body = document.getElementById('statsBody');
+                const toggle = document.getElementById('statsToggle');
+                if (!body || !toggle) return;
+                body.classList.toggle('collapsed');
+                toggle.classList.toggle('collapsed');
+                this.statsCollapsed = body.classList.contains('collapsed');
+                try {
+                    localStorage.setItem('xsukaxStatsCollapsed', this.statsCollapsed ? '1' : '0');
+                } catch (e) {
+                    // ignore storage errors
+                }
+            },
+
+            formatUptime(seconds) {
+                if (seconds == null) return '—';
+                const s = Math.floor(seconds);
+                const d = Math.floor(s / 86400);
+                const h = Math.floor((s % 86400) / 3600);
+                const m = Math.floor((s % 3600) / 60);
+                const sec = s % 60;
+                if (d > 0) return d + 'd ' + h + 'h';
+                if (h > 0) return h + 'h ' + m + 'm';
+                if (m > 0) return m + 'm ' + sec + 's';
+                return sec + 's';
+            },
+
+            formatNumber(value, digits) {
+                if (value == null || isNaN(value)) return '—';
+                return Number(value).toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
             },
 
             async fetchAvailableModels() {
@@ -466,6 +623,7 @@
                 
                 this.saveSettingsToStorage();
                 this.closeSettings();
+                this.startStatusPolling();
                 this.showNotification('Success', 'Settings saved successfully');
             },
 
@@ -842,6 +1000,7 @@
                 }
                 
                 this.abortController = null;
+                setTimeout(() => this.fetchStatus(), 500);
             },
 
             extractThinkingRealtime(text) {
